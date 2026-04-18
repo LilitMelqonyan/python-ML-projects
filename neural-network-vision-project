@@ -1,0 +1,166 @@
+import numpy as np
+import keras
+from keras import layers
+
+
+NUM_CLASSES = 100
+IMG_SIZE = 64
+PATCH_SIZE = 8
+NUM_PATCHES = (IMG_SIZE // PATCH_SIZE) ** 2
+
+EMBED_DIM = 256
+BLOCKS = 4
+
+BATCH = 128
+EPOCHS = 1
+
+
+(x_train, y_train), (x_test, y_test) = keras.datasets.cifar100.load_data()
+
+
+augment = keras.Sequential([
+    layers.Normalization(),
+    layers.Resizing(IMG_SIZE, IMG_SIZE),
+    layers.RandomFlip("horizontal"),
+    layers.RandomZoom(0.2)
+])
+
+augment.layers[0].adapt(x_train)
+
+
+class PatchEmbed(layers.Layer):
+    def __init__(self, p):
+        super().__init__()
+        self.p = p
+
+    def call(self, x):
+        x = keras.ops.image.extract_patches(x, self.p)
+        b = keras.ops.shape(x)[0]
+        x = keras.ops.reshape(x, (b, -1, keras.ops.shape(x)[-1]))
+        return x
+
+
+class PosEnc(layers.Layer):
+    def __init__(self, n):
+        super().__init__()
+        self.n = n
+
+    def build(self, shape):
+        d = shape[-1]
+        self.w = self.add_weight(
+            shape=(self.n, d),
+            initializer="glorot_uniform",
+            trainable=True
+        )
+
+    def call(self, x):
+        return x + self.w
+
+
+class Mixer(layers.Layer):
+    def __init__(self, dim):
+        super().__init__()
+
+        self.n1 = layers.LayerNormalization()
+        self.n2 = layers.LayerNormalization()
+
+        self.token = keras.Sequential([
+            layers.Dense(NUM_PATCHES, activation="gelu"),
+            layers.Dense(NUM_PATCHES)
+        ])
+
+        self.channel = keras.Sequential([
+            layers.Dense(dim * 2, activation="gelu"),
+            layers.Dense(dim)
+        ])
+
+    def call(self, x):
+        h = self.n1(x)
+        h = keras.ops.transpose(h, (0, 2, 1))
+        h = self.token(h)
+        h = keras.ops.transpose(h, (0, 2, 1))
+        x = x + h
+
+        h = self.n2(x)
+        h = self.channel(h)
+        return x + h
+
+class FNet(layers.Layer):
+    def __init__(self, dim):
+        super().__init__()
+
+        self.n1 = layers.LayerNormalization()
+        self.n2 = layers.LayerNormalization()
+
+        self.ffn = keras.Sequential([
+            layers.Dense(dim, activation="gelu"),
+            layers.Dense(dim)
+        ])
+
+    def call(self, x):
+        fft = keras.ops.fft2((x, keras.ops.zeros_like(x)))[0]
+
+        x = self.n1(x + fft)
+        x = self.n2(x + self.ffn(x))
+        return x
+
+class gMLP(layers.Layer):
+    def __init__(self, dim):
+        super().__init__()
+
+        self.norm = layers.LayerNormalization()
+        self.proj = layers.Dense(dim * 2)
+        self.out = layers.Dense(dim)
+        self.spatial = layers.Dense(NUM_PATCHES, bias_initializer="ones")
+
+    def call(self, x):
+        h = self.norm(x)
+        h = self.proj(h)
+
+        u, v = keras.ops.split(h, 2, axis=2)
+
+        v = keras.ops.transpose(v, (0, 2, 1))
+        v = self.spatial(v)
+        v = keras.ops.transpose(v, (0, 2, 1))
+
+        h = u * v
+        h = self.out(h)
+
+        return x + h
+
+def build(block):
+    inp = layers.Input(shape=(32, 32, 3))
+
+    x = augment(inp)
+    x = PatchEmbed(PATCH_SIZE)(x)
+    x = layers.Dense(EMBED_DIM)(x)
+
+    for _ in range(BLOCKS):
+        x = block(EMBED_DIM)(x)
+
+    x = layers.GlobalAveragePooling1D()(x)
+    out = layers.Dense(NUM_CLASSES)(x)
+
+    return keras.Model(inp, out)
+
+def train(model, lr):
+    model.compile(
+        optimizer=keras.optimizers.Adam(lr),
+        loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+        metrics=["accuracy"]
+    )
+
+    model.fit(
+        x_train, y_train,
+        batch_size=BATCH,
+        epochs=EPOCHS,
+        validation_split=0.1,
+        verbose=1
+    )
+
+    model.evaluate(x_test, y_test)
+
+if __name__ == "__main__":
+    train(build(Mixer), 0.005)
+    train(build(FNet), 0.001)
+    train(build(gMLP), 0.003)
